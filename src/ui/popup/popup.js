@@ -29,43 +29,62 @@ function renderStats(stats) {
   }
 }
 
-// Freshness = min(lastRemote, lastThreat). If either feed hasn't checked in
-// recently, the extension is running with stale defenses — we want the user
-// to know before something slips through.
+// Two separate ways the defenses go stale, and the indicator must catch both:
+//   - check age: this browser hasn't reached GitHub lately (network problem)
+//   - data age: it reaches GitHub fine, but the file it gets is old (the feed
+//     pipeline upstream is broken — this went unnoticed for 5 months in 2026
+//     because only the check age was shown)
+// Data age comes from the threat file's own "updated" date (threatVersion).
+const DAY_MS = 86_400_000;
+
 function fmtAge(ms) {
   if (ms < 60_000) return "just now";
   if (ms < 3_600_000) return Math.floor(ms / 60_000) + " min ago";
-  if (ms < 86_400_000) return Math.floor(ms / 3_600_000) + "h ago";
-  return Math.floor(ms / 86_400_000) + "d ago";
+  if (ms < DAY_MS) return Math.floor(ms / 3_600_000) + "h ago";
+  return Math.floor(ms / DAY_MS) + "d ago";
+}
+
+function fmtDataDay(days) {
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  return days + " days ago";
 }
 
 async function renderFreshness() {
-  const { lastRemoteFeedTs = 0, lastThreatFeedTs = 0 } = await api.storage.local.get({
-    lastRemoteFeedTs: 0,
-    lastThreatFeedTs: 0
-  });
-  const oldest = Math.min(
-    lastRemoteFeedTs || 0,
-    lastThreatFeedTs || 0
-  );
+  const { lastRemoteFeedTs = 0, lastThreatFeedTs = 0, threatVersion = "" } =
+    await api.storage.local.get({ lastRemoteFeedTs: 0, lastThreatFeedTs: 0, threatVersion: "" });
   const el = document.getElementById("freshness");
   const label = document.getElementById("freshness-label");
   el.classList.remove("fresh", "stale", "dead");
-  if (!oldest) {
+
+  const oldestCheck = Math.min(lastRemoteFeedTs || 0, lastThreatFeedTs || 0);
+  const dataTs = /^\d{4}-\d{2}-\d{2}$/.test(threatVersion) ? Date.parse(threatVersion + "T00:00:00Z") : NaN;
+  if (!oldestCheck || Number.isNaN(dataTs)) {
     el.classList.add("dead");
     label.textContent = "Threat lists have never updated — check your network";
     return;
   }
-  const age = Date.now() - oldest;
-  if (age < 26 * 3600_000) {
-    el.classList.add("fresh");
-    label.textContent = "Threat lists checked " + fmtAge(age);
-  } else if (age < 72 * 3600_000) {
-    el.classList.add("stale");
-    label.textContent = "Threat lists last checked " + fmtAge(age) + " — normally every 24h";
-  } else {
+
+  const now = Date.now();
+  const checkAge = now - oldestCheck;
+  // "updated" is a UTC calendar day, so today's file is 0 days old all day.
+  const dataDays = Math.floor((now - dataTs) / DAY_MS);
+
+  if (dataDays > 7) {
     el.classList.add("dead");
-    label.textContent = "Threat lists " + fmtAge(age) + " out of date — check network";
+    label.textContent = `Threat data is ${dataDays} days old — updates have stopped`;
+  } else if (checkAge >= 72 * 3_600_000) {
+    el.classList.add("dead");
+    label.textContent = "Threat lists last checked " + fmtAge(checkAge) + " — check network";
+  } else if (dataDays > 3) {
+    el.classList.add("stale");
+    label.textContent = `Threat data from ${fmtDataDay(dataDays)} — normally updated daily`;
+  } else if (checkAge >= 26 * 3_600_000) {
+    el.classList.add("stale");
+    label.textContent = "Threat lists last checked " + fmtAge(checkAge) + " — normally every 24h";
+  } else {
+    el.classList.add("fresh");
+    label.textContent = `Threat data from ${fmtDataDay(dataDays)} · checked ${fmtAge(checkAge)}`;
   }
 }
 
