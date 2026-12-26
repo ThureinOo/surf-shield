@@ -24,10 +24,24 @@ jobs:
         with:
           node-version: 20
 
+      # Candidates seen by the previous run, so the build checks new domains
+      # first. Kept in the Actions cache rather than the repo to keep history
+      # small; a miss just means a random order for one run.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .feed-state
+          key: feed-state-${{ github.run_id }}
+          restore-keys: feed-state-
+
       - name: Build threat-domains.json from feeds
         env:
           URLHAUS_AUTH_KEY: ${{ secrets.URLHAUS_AUTH_KEY }}
         run: node scripts/build-threat-feeds.mjs
+
+      - uses: actions/cache/save@v4
+        with:
+          path: .feed-state
+          key: feed-state-${{ github.run_id }}
 
       - name: Sanity-check output
         run: |

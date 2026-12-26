@@ -9,3 +9,6 @@ node_modules/
 worker/.dev.vars
 worker/.wrangler/
 worker/wrangler.toml.bak
+
+# Feed-builder state (persisted via the Actions cache)
+.feed-state/

@@ -4,7 +4,8 @@
 //   node scripts/build-threat-feeds.mjs
 // Requires Node 18+.
 
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomInt } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { checkLive } from "./lib/dns-liveness.mjs";
@@ -68,7 +69,11 @@ function parse(text, format) {
   return out;
 }
 
-const dest = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "remote", "threat-domains.json");
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const dest = path.join(root, "remote", "threat-domains.json");
+// Candidates seen in the previous run. Lives in the Actions cache (see the
+// workflow), not the repo, so daily runs don't bloat git history.
+const statePath = path.join(root, ".feed-state", "seen.json");
 
 // Yesterday's output: the fallback for any bucket whose feed fails today.
 let previous = { malware: [], phishing: [] };
@@ -133,6 +138,39 @@ const phishing = buckets.phishing;
 // Overlap goes to malware (stronger action).
 for (const d of malware) phishing.delete(d);
 
+// ---- Candidate order ----
+// The caps mean only the first live candidates make the cut, so order decides
+// what users get. Feed order let Phishing Army's A-Z sort keep every n-z
+// domain out. Instead: domains new since the last run first (fresh phishing
+// matters most), then yesterday's picks still listed (keeps the daily diff
+// small), then the rest shuffled so no range is starved. Without saved state
+// everything counts as new, which is a plain random order.
+let seen = { malware: [], phishing: [] };
+try {
+  seen = JSON.parse(await readFile(statePath, "utf8"));
+} catch {}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function prioritize(candidates, bucket) {
+  const seenSet = new Set(seen[bucket] || []);
+  const picked = new Set(previous[bucket] || []);
+  const fresh = [], kept = [], rest = [];
+  for (const d of candidates) {
+    if (!seenSet.has(d)) fresh.push(d);
+    else if (picked.has(d)) kept.push(d);
+    else rest.push(d);
+  }
+  console.log(`${bucket} order: ${fresh.length} new, ${kept.length} kept from last run, ${rest.length} other`);
+  return [...shuffle(fresh), ...kept, ...shuffle(rest)];
+}
+
 // ---- Liveness filter ----
 // Dead (NXDOMAIN) entries can't hurt anyone but waste the capped rule budget,
 // so only domains that still resolve make the cut. Backfills from the full
@@ -172,9 +210,11 @@ const out = {
   sources,
   // Feeds that failed this run and were carried forward from the previous file.
   degraded,
-  malware: await filterLive([...malware], MAX_MALWARE, "malware liveness"),
-  phishing: await filterLive([...phishing], MAX_PHISHING, "phishing liveness")
+  malware: await filterLive(prioritize([...malware], "malware"), MAX_MALWARE, "malware liveness"),
+  phishing: await filterLive(prioritize([...phishing], "phishing"), MAX_PHISHING, "phishing liveness")
 };
 
 await writeFile(dest, JSON.stringify(out, null, 1) + "\n");
+await mkdir(path.dirname(statePath), { recursive: true });
+await writeFile(statePath, JSON.stringify({ malware: [...malware], phishing: [...phishing] }));
 console.log(`Wrote ${out.malware.length} malware + ${out.phishing.length} phishing domains to remote/threat-domains.json`);
