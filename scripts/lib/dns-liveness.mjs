@@ -4,10 +4,17 @@
 // dead domain if timeouts are treated as "not live". So distinguish the two:
 // NXDOMAIN / no records is a definitive "dead", while a timeout or SERVFAIL is
 // "unknown" and is retried on the next resolver.
+//
+// The system resolver goes first: on GitHub-hosted runners the public
+// resolvers throttle the shared cloud IPs so hard that ~95% of queries time
+// out, while the runner's own DNS (Azure) answers them. Public resolvers are
+// the fallback.
 
 import { Resolver } from "node:dns/promises";
 
-const RESOLVERS = ["1.1.1.1", "8.8.8.8", "9.9.9.9"].map((ip) => {
+const SYSTEM = new Resolver({ timeout: 2500, tries: 1 });
+
+const PUBLIC = ["1.1.1.1", "8.8.8.8", "9.9.9.9"].map((ip) => {
   const r = new Resolver({ timeout: 2500, tries: 1 });
   r.setServers([ip]);
   return r;
@@ -33,9 +40,11 @@ let next = 0;
 // Callers decide what "unknown" means: skip it when building a capped list,
 // keep it when pruning a curated one.
 export async function checkLive(domain) {
+  const first = await askOne(SYSTEM, domain);
+  if (first !== null) return first;
   const start = next++;
-  for (let i = 0; i < RESOLVERS.length; i++) {
-    const answer = await askOne(RESOLVERS[(start + i) % RESOLVERS.length], domain);
+  for (let i = 0; i < PUBLIC.length; i++) {
+    const answer = await askOne(PUBLIC[(start + i) % PUBLIC.length], domain);
     if (answer !== null) return answer;
   }
   return null;

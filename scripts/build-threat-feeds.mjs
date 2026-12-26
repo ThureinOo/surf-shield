@@ -147,18 +147,23 @@ async function filterLive(candidates, cap, label) {
   const pool = candidates.slice(0, MAX_CHECKS_PER_BUCKET);
   const live = [];
   let checked = 0;
+  let dead = 0;
+  let unknown = 0;
   let next = 0;
 
   async function worker() {
     while (next < pool.length && live.length < cap) {
       const domain = pool[next++];
       checked++;
-      if ((await checkLive(domain)) === true) live.push(domain);
+      const answer = await checkLive(domain);
+      if (answer === true) live.push(domain);
+      else if (answer === false) dead++;
+      else unknown++;
     }
   }
 
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-  console.log(`${label}: ${live.length} live of ${checked} checked (${candidates.length} candidates)`);
+  console.log(`${label}: ${live.length} live, ${dead} dead, ${unknown} no answer of ${checked} checked (${candidates.length} candidates)`);
   return live.slice(0, cap).sort();
 }
 
