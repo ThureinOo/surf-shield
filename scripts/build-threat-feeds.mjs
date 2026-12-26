@@ -18,9 +18,11 @@ const FEEDS = [
   {
     name: "URLhaus",
     bucket: "malware",
-    format: "urlhaus-csv",
+    // Host file: only hostnames that are serving malware now or were added in
+    // the past 48h, with Tranco Top 1M domains already excluded upstream.
+    format: "hosts",
     url: URLHAUS_AUTH_KEY
-      ? `https://urlhaus-api.abuse.ch/v2/files/exports/${encodeURIComponent(URLHAUS_AUTH_KEY)}/recent.csv`
+      ? `https://urlhaus-api.abuse.ch/v2/files/exports/${encodeURIComponent(URLHAUS_AUTH_KEY)}/hostfile.txt`
       : null
   },
   { name: "Hagezi TIF Mini", bucket: "malware", format: "adblock", url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.mini.txt" },
@@ -48,19 +50,13 @@ function parse(text, format) {
   for (let line of text.split("\n")) {
     line = line.trim().toLowerCase();
     if (!line || line.startsWith("#") || line.startsWith("!")) continue;
-    if (format === "urlhaus-csv") {
-      // "id","dateadded","url","url_status",... — take the first quoted URL.
-      const m = line.match(/"(https?:\/\/[^"]+)"/);
-      if (!m) continue;
-      try {
-        line = new URL(m[1]).hostname;
-      } catch {
-        continue;
-      }
-    } else if (format === "hosts") {
+    if (format === "hosts") {
+      // "127.0.0.1 example.com" or a bare "example.com" per line.
       const parts = line.split(/\s+/);
-      if (parts.length < 2 || !/^(127\.0\.0\.1|0\.0\.0\.0)$/.test(parts[0])) continue;
-      line = parts[1];
+      if (parts.length >= 2) {
+        if (!/^(127\.0\.0\.1|0\.0\.0\.0)$/.test(parts[0])) continue;
+        line = parts[1];
+      }
     } else if (format === "adblock") {
       const m = line.match(/^\|\|([a-z0-9.-]+)\^$/);
       if (!m) continue;
@@ -80,6 +76,26 @@ try {
   previous = JSON.parse(await readFile(dest, "utf8"));
 } catch {}
 
+// Feed servers occasionally drop a connection mid-body ("terminated"); retry
+// transient failures a few times before declaring the feed degraded. 4xx
+// responses (bad key, unconfirmed account, gone) are permanent — fail fast.
+async function fetchText(url, attempts = 3) {
+  for (let i = 1; ; i++) {
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "surf-shield-feed-builder" } });
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}`);
+        err.permanent = res.status >= 400 && res.status < 500;
+        throw err;
+      }
+      return await res.text();
+    } catch (e) {
+      if (e.permanent || i >= attempts) throw e;
+      await new Promise((r) => setTimeout(r, 2000 * i));
+    }
+  }
+}
+
 const buckets = { malware: new Set(), phishing: new Set() };
 const sources = [];
 const degraded = [];
@@ -87,9 +103,7 @@ const degraded = [];
 for (const feed of FEEDS) {
   try {
     if (!feed.url) throw new Error("no Auth-Key configured (set URLHAUS_AUTH_KEY)");
-    const res = await fetch(feed.url, { headers: { "User-Agent": "surf-shield-feed-builder" } });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const domains = parse(await res.text(), feed.format);
+    const domains = parse(await fetchText(feed.url), feed.format);
     // An empty parse means the format changed under us — treat as a failure.
     if (domains.length === 0) throw new Error("parsed 0 domains");
     for (const d of domains) buckets[feed.bucket].add(d);
