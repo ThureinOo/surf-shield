@@ -7,7 +7,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { Resolver } from "node:dns/promises";
+import { checkLive } from "./lib/dns-liveness.mjs";
 
 // malware bucket -> silent DNR block; phishing bucket -> warning page on visit.
 // URLhaus exports need a free abuse.ch Auth-Key since 2026-10-21 (legacy
@@ -136,22 +136,12 @@ for (const d of malware) phishing.delete(d);
 // ---- Liveness filter ----
 // Dead (NXDOMAIN) entries can't hurt anyone but waste the capped rule budget,
 // so only domains that still resolve make the cut. Backfills from the full
-// candidate pool until the cap is reached or candidates run out.
-const resolver = new Resolver();
-resolver.setServers(["1.1.1.1", "8.8.8.8"]);
-
-async function isLive(domain) {
-  const query = (type) =>
-    resolver.resolve(domain, type).then((r) => r.length > 0, () => false);
-  const timeout = new Promise((r) => setTimeout(r, 3000, false));
-  return Promise.race([
-    query("A").then((ok) => ok || query("AAAA").then((ok2) => ok2 || query("CNAME"))),
-    timeout
-  ]);
-}
-
+// candidate pool until the cap is reached or candidates run out. Domains no
+// resolver answered for are skipped (not "live") — the pool backfills them.
 const MAX_CHECKS_PER_BUCKET = 60000;
-const CONCURRENCY = 200;
+// 200 parallel lookups got throttled by the public resolvers (most answers
+// timed out); 64 keeps a full run in a couple of minutes.
+const CONCURRENCY = 64;
 
 async function filterLive(candidates, cap, label) {
   const pool = candidates.slice(0, MAX_CHECKS_PER_BUCKET);
@@ -163,7 +153,7 @@ async function filterLive(candidates, cap, label) {
     while (next < pool.length && live.length < cap) {
       const domain = pool[next++];
       checked++;
-      if (await isLive(domain)) live.push(domain);
+      if ((await checkLive(domain)) === true) live.push(domain);
     }
   }
 

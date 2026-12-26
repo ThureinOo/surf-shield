@@ -9,26 +9,13 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { Resolver } from "node:dns/promises";
+import { checkLive } from "./lib/dns-liveness.mjs";
 
 const GRACE_DAYS = 7;
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const blocklistPath = path.join(root, "remote", "blocklist.json");
 const trackerPath = path.join(root, "remote", "dead-tracker.json");
-
-const resolver = new Resolver();
-resolver.setServers(["1.1.1.1", "8.8.8.8"]);
-
-async function isLive(domain) {
-  const query = (type) =>
-    resolver.resolve(domain, type).then((r) => r.length > 0, () => false);
-  const timeout = new Promise((r) => setTimeout(r, 3000, false));
-  return Promise.race([
-    query("A").then((ok) => ok || query("AAAA").then((ok2) => ok2 || query("CNAME"))),
-    timeout
-  ]);
-}
 
 const list = JSON.parse(await readFile(blocklistPath, "utf8"));
 let tracker = {};
@@ -43,8 +30,11 @@ let removedCount = 0;
 for (const bucket of ["domains", "phishingDomains"]) {
   const kept = [];
   for (const domain of list[bucket]) {
-    if (await isLive(domain)) {
-      delete tracker[domain];
+    const live = await checkLive(domain);
+    // Unknown (no resolver answered) is kept and never counts as a dead day —
+    // a resolver hiccup must not start the removal clock.
+    if (live !== false) {
+      if (live) delete tracker[domain];
       kept.push(domain);
       continue;
     }
