@@ -12,13 +12,21 @@ jobs:
   update:
     runs-on: ubuntu-latest
     steps:
+      # main requires reviewed PRs, so the default GITHUB_TOKEN can't push the
+      # daily data commit. FEEDS_DEPLOY_KEY is a write deploy key that is listed
+      # as a bypass actor in the "main" ruleset. Without it, checkout falls back
+      # to GITHUB_TOKEN and the push step below fails loudly.
       - uses: actions/checkout@v4
+        with:
+          ssh-key: ${{ secrets.FEEDS_DEPLOY_KEY }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
       - name: Build threat-domains.json from feeds
+        env:
+          URLHAUS_AUTH_KEY: ${{ secrets.URLHAUS_AUTH_KEY }}
         run: node scripts/build-threat-feeds.mjs
 
       - name: Sanity-check output
