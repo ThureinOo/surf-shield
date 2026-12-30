@@ -27,11 +27,11 @@ jobs:
           node -e '
             const fs = require("fs");
             const rules = JSON.parse(fs.readFileSync("rules/generated.json", "utf8"));
-            const cosmetic = JSON.parse(fs.readFileSync("rules/cosmetic.json", "utf8"));
+            const cosmeticRules = fs.readFileSync("rules/cosmetic.css", "utf8").trim().split("\n").length; // 50 selectors each
             if (!Array.isArray(rules) || rules.length < 10000) throw new Error("rules/generated.json suspiciously small: " + rules.length);
             if (rules.length > 29000) throw new Error("rules/generated.json over budget: " + rules.length);
-            if (!Array.isArray(cosmetic) || cosmetic.length < 1000) throw new Error("rules/cosmetic.json suspiciously small");
-            console.log(`OK: ${rules.length} rules, ${cosmetic.length} cosmetic selectors`);
+            if (cosmeticRules < 20) throw new Error("rules/cosmetic.css suspiciously small");
+            console.log(`OK: ${rules.length} rules, ${cosmeticRules} cosmetic rules`);
           '
 
       - name: Create pull request
@@ -41,12 +41,12 @@ jobs:
           title: "Weekly filter-list update"
           commit-message: "rules: weekly filter-list rebuild"
           body: |
-            Automated weekly rebuild of `rules/generated.json` and `rules/cosmetic.json`
+            Automated weekly rebuild of `rules/generated.json` and `rules/cosmetic.css`
             from AdGuard Popups, EasyPrivacy, and EasyList.
 
             Review, merge, then bump the manifest version and cut a release so
             store users receive the new static rules.
           add-paths: |
             rules/generated.json
-            rules/cosmetic.json
+            rules/cosmetic.css
           delete-branch: true

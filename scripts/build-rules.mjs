@@ -176,8 +176,16 @@ async function main() {
   await writeFile(out, JSON.stringify(rules));
   console.log(`Wrote ${rules.length} rules -> ${out}`);
 
-  const cosmeticOut = path.join(root, "rules", "cosmetic.json");
-  await writeFile(cosmeticOut, JSON.stringify([...cosmetics]));
+  // Chunked rules: one invalid selector voids only its chunk of 50, not the
+  // whole stylesheet.
+  const CHUNK = 50;
+  const selectors = [...cosmetics];
+  let css = "";
+  for (let i = 0; i < selectors.length; i += CHUNK) {
+    css += selectors.slice(i, i + CHUNK).join(",") + "{display:none !important;}\n";
+  }
+  const cosmeticOut = path.join(root, "rules", "cosmetic.css");
+  await writeFile(cosmeticOut, css);
   console.log(`Wrote ${cosmetics.size} cosmetic selectors -> ${cosmeticOut}`);
 }
 

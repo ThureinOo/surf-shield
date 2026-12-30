@@ -11,7 +11,7 @@ malicious ads, popunders, forced redirects, phishing sites, and risky downloads.
 - **Redirect chains** — 3+ rapid cross-domain redirects are cut with a warning page
 - **Phishing** — heuristic scoring: punycode lookalikes (decoded on the warning page), IP hosts, credential-in-URL, high-abuse TLDs, brand typosquats, DGA-style machine-generated domain names, provenance boost (arriving from a threat-listed site or right after an ad block raises the score)
 - **Risky downloads** — .exe/.scr/.bat etc. are paused with a warning tab (Resume / Cancel)
-- **Cosmetic filtering** — ~13k element-hiding selectors (`rules/cosmetic.json`)
+- **Cosmetic filtering** — ~13k element-hiding selectors (`rules/cosmetic.css`)
 - **Remote blocklist** — fetched daily from this repo (`remote/blocklist.json`); edits reach all users within 24 hours, no release needed
 - **Threat-intel feeds** — URLhaus, Hagezi TIF Mini, and Phishing Army aggregated daily into `remote/threat-domains.json`; sub-resources from malware domains are blocked silently, direct visits and phishing domains get the warning page (bypassable one visit at a time only)
 - **Stealer-delivery protection** — download risk scoring (double extensions, fake installer names, ad-redirect provenance) and ClickFix clipboard-hijack blocking (pages that copy hidden shell commands "to verify you are human") — Windows + macOS payloads
@@ -61,7 +61,7 @@ src/
 rules/
   ads.json             handcrafted popunder/ad-network rules
   generated.json       auto-built from AdGuard/EasyList (weekly workflow)
-  cosmetic.json        element-hiding selectors (weekly workflow)
+  cosmetic.css        element-hiding selectors (weekly workflow)
 remote/                fetched by users daily from raw.githubusercontent.com
 icons/                 toolbar + store icons
 scripts/               maintainer tools (build-rules.mjs, block.mjs, build-threat-feeds.mjs)
@@ -75,7 +75,7 @@ worker/                Cloudflare Worker that proxies user scam reports into Git
 ### Filter lists (automated, weekly)
 
 `.github/workflows/update-filter-rules.yml` runs every Monday (or manually via
-"Run workflow"): rebuilds `rules/generated.json` + `rules/cosmetic.json` and opens a
+"Run workflow"): rebuilds `rules/generated.json` + `rules/cosmetic.css` and opens a
 PR. **Your job:** review, merge, bump the `manifest.json` version, and cut a
 release — static rules only reach users through an extension update.
 
@@ -152,7 +152,7 @@ or virustotal.com; an addition blocks the site for every user.
    - `scripts/`, `tests/`, `.github/` — maintainer tooling only
 7. Upload: [AMO Developer Hub](https://addons.mozilla.org/developers/) → Surf Shield →
    **Upload New Version** (reuse the reviewer notes: link this repo, note that
-   `rules/generated.json` + `rules/cosmetic.json` are reproducible with
+   `rules/generated.json` + `rules/cosmetic.css` are reproducible with
    `node scripts/build-rules.mjs`, and that the linter's "coin miner" hit is a
    blocking rule from EasyList). Chrome Web Store dashboard once registered there.
 8. Tag the release: `git tag vX.Y.Z && git push --tags`

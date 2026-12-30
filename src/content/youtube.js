@@ -282,7 +282,12 @@
     }
   }
 
-  new MutationObserver(killNag).observe(document.documentElement, {
+  // YouTube mutates its DOM constantly; one check per 250ms is plenty.
+  let nagTimer = 0;
+  new MutationObserver(() => {
+    if (nagTimer) return;
+    nagTimer = setTimeout(() => { nagTimer = 0; killNag(); }, 250);
+  }).observe(document.documentElement, {
     childList: true,
     subtree: true
   });
