@@ -6,7 +6,7 @@ import {
   CHAIN_WINDOW_MS, CHAIN_MAX_HOPS, CHAIN_SCORE_THRESHOLD,
   SEEN_TTL_MS, STATS_EVENTS_MAX,
   safeHostOf, etldPlusOne, levenshtein, looksGenerated,
-  phishingScore, chainScore
+  phishingScore, chainScore, domainInSet
 } from "./background/util.js";
 
 const api = typeof browser !== "undefined" ? browser : chrome;
@@ -61,7 +61,16 @@ function resetTabBadge(tabId) {
 
 api.action.setBadgeBackgroundColor({ color: "#c0392b" });
 
-async function bumpStat(key, tabId, hostOrUrl) {
+// Stat updates are read-modify-write on storage; run them one at a time or
+// blocks that land together overwrite each other's counts.
+let statQueue = Promise.resolve();
+function bumpStat(key, tabId, hostOrUrl) {
+  const run = statQueue.then(() => writeStat(key, tabId, hostOrUrl));
+  statQueue = run.catch(() => {}); // a failed write must not block later ones
+  return run;
+}
+
+async function writeStat(key, tabId, hostOrUrl) {
   const { stats } = await getState();
   stats[key] = (stats[key] || 0) + 1;
 
@@ -119,18 +128,21 @@ async function isSeenBefore(base) {
   return !!ts && Date.now() - ts < SEEN_TTL_MS;
 }
 
+// Persist shortly after the last visit. A one-shot timer (not an interval) so
+// an idle worker does no work, and short enough to fire before the browser
+// suspends it (~30s idle), which would lose the in-memory update.
+const SEEN_FLUSH_MS = 5000;
+
 function markSeen(base) {
   if (!base || !seenHosts) return;
   seenHosts[base] = Date.now();
+  if (seenDirty) return; // flush already scheduled
   seenDirty = true;
+  setTimeout(async () => {
+    seenDirty = false;
+    try { await api.storage.local.set({ seenHosts }); } catch {}
+  }, SEEN_FLUSH_MS);
 }
-
-// Persist debounced — onCompleted fires often.
-setInterval(async () => {
-  if (!seenDirty || !seenHosts) return;
-  seenDirty = false;
-  try { await api.storage.local.set({ seenHosts }); } catch {}
-}, 30000);
 
 // ---- Redirect chain breaker ----
 // tabId -> { hops: [{host, time}], lastCommit }
@@ -200,16 +212,32 @@ async function isAllowlisted(hostname) {
 // being tricked, not spotting a false positive.
 const oneTimeAllow = new Set();
 
-async function isListedDomain(hostname) {
-  const { remoteDomains, remotePhishing, threatPhishing, threatMalware } =
-    await api.storage.local.get({
-      remoteDomains: [],
-      remotePhishing: [],
-      threatPhishing: [],
-      threatMalware: []
+// The lists hold ~23k domains. Reading them from storage and scanning them
+// linearly on every navigation cost tens of ms, so keep them as Sets for the
+// worker's lifetime and drop the cache whenever they are rewritten.
+const LIST_KEYS = ["remoteDomains", "remotePhishing", "threatPhishing", "threatMalware"];
+let domainLists = null; // Promise<{ [key]: Set<string> }>
+
+function getDomainLists() {
+  if (!domainLists) {
+    const loading = api.storage.local
+      .get(Object.fromEntries(LIST_KEYS.map((k) => [k, []])))
+      .then((data) => Object.fromEntries(LIST_KEYS.map((k) => [k, new Set(data[k])])));
+    loading.catch(() => {
+      if (domainLists === loading) domainLists = null; // retry on next use
     });
-  const all = [...remoteDomains, ...remotePhishing, ...threatPhishing, ...threatMalware];
-  return all.some((d) => hostname === d || hostname.endsWith("." + d));
+    domainLists = loading;
+  }
+  return domainLists;
+}
+
+api.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && LIST_KEYS.some((k) => k in changes)) domainLists = null;
+});
+
+async function isListedDomain(hostname) {
+  const lists = await getDomainLists();
+  return LIST_KEYS.some((k) => domainInSet(hostname, lists[k]));
 }
 
 api.webNavigation.onBeforeNavigate.addListener(async (details) => {
@@ -249,12 +277,8 @@ api.webNavigation.onBeforeNavigate.addListener(async (details) => {
 
   if (!settings.phishing) return;
 
-  const { remotePhishing, threatPhishing, threatMalware } = await api.storage.local.get({
-    remotePhishing: [],
-    threatPhishing: [],
-    threatMalware: []
-  });
-  if (threatMalware.some((d) => host === d || host.endsWith("." + d))) {
+  const { remotePhishing, threatPhishing, threatMalware } = await getDomainLists();
+  if (domainInSet(host, threatMalware)) {
     noteAdActivity();
     await bumpStat("phishing", details.tabId, host);
     api.tabs.update(details.tabId, {
@@ -262,7 +286,7 @@ api.webNavigation.onBeforeNavigate.addListener(async (details) => {
     });
     return;
   }
-  if (remotePhishing.some((d) => host === d || host.endsWith("." + d))) {
+  if (domainInSet(host, remotePhishing)) {
     noteAdActivity();
     await bumpStat("phishing", details.tabId, host);
     api.tabs.update(details.tabId, {
@@ -270,7 +294,7 @@ api.webNavigation.onBeforeNavigate.addListener(async (details) => {
     });
     return;
   }
-  if (threatPhishing.some((d) => host === d || host.endsWith("." + d))) {
+  if (domainInSet(host, threatPhishing)) {
     noteAdActivity();
     await bumpStat("phishing", details.tabId, host);
     api.tabs.update(details.tabId, {
@@ -425,12 +449,8 @@ async function downloadRiskReasons(item, name, sourceHost) {
   try {
     refHost = new URL(ref).hostname;
   } catch {}
-  const { remotePhishing, threatPhishing } = await api.storage.local.get({
-    remotePhishing: [],
-    threatPhishing: []
-  });
-  const badLists = [...remotePhishing, ...threatPhishing];
-  if ([sourceHost, refHost].filter(Boolean).some((h) => badLists.some((d) => h === d || h.endsWith("." + d)))) {
+  const { remotePhishing, threatPhishing } = await getDomainLists();
+  if ([sourceHost, refHost].some((h) => h && (domainInSet(h, remotePhishing) || domainInSet(h, threatPhishing)))) {
     reasons.push("Source domain is on a threat-intelligence list");
   }
   if (Date.now() - lastAdActivity < AD_PROVENANCE_WINDOW_MS) {
@@ -632,6 +652,7 @@ async function updateRemoteRules() {
     remoteDomains: domains,
     remotePhishing: phishing
   });
+  domainLists = null; // onChanged may arrive after set() resolves
   await syncAllowlistRules(); // drop allow rules for domains now on the list
   console.log(`[surf-shield] remote list v${list.version}: ${domains.length} domains, ${patterns.length} patterns`);
 }
@@ -684,6 +705,7 @@ async function updateThreatRules() {
     threatMalware: malware,
     threatPhishing: phishing
   });
+  domainLists = null; // onChanged may arrive after set() resolves
   await syncAllowlistRules(); // drop allow rules for domains now on the list
   console.log(`[surf-shield] threat feeds ${list.updated}: ${malware.length} malware, ${phishing.length} phishing`);
 }
@@ -697,16 +719,20 @@ api.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "temp-allow-sweep") pruneTempAllow();
 });
 
-let cosmeticsCache = null;
-async function getCosmetics() {
-  if (cosmeticsCache) return cosmeticsCache;
+// Cosmetic selectors ship as a ready-made stylesheet that the browser loads
+// itself: no 220 KB message per page and no CSS string built in the page.
+async function applyCosmetics(sender) {
+  if (!sender.tab || !sender.url) return;
+  const { settings } = await getState();
+  if (!settings.cosmetics || (await isAllowlisted(new URL(sender.url).hostname))) return;
+  // documentId pins the exact page (the tab may have navigated meanwhile);
+  // Firefox lacks it, so fall back to the frame.
+  const target = sender.documentId
+    ? { tabId: sender.tab.id, documentIds: [sender.documentId] }
+    : { tabId: sender.tab.id, frameIds: [sender.frameId || 0] };
   try {
-    const res = await fetch(api.runtime.getURL("rules/cosmetic.json"));
-    cosmeticsCache = await res.json();
-  } catch {
-    cosmeticsCache = [];
-  }
-  return cosmeticsCache;
+    await api.scripting.insertCSS({ target, files: ["rules/cosmetic.css"] });
+  } catch {} // tab closed or navigated away
 }
 
 // ---- Messages from content scripts and popup ----
@@ -747,8 +773,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ allowed });
         break;
       }
-      case "get-cosmetics": {
-        sendResponse({ selectors: await getCosmetics() });
+      case "apply-cosmetics": {
+        await applyCosmetics(sender);
+        sendResponse({ ok: true });
         break;
       }
       case "get-config": {

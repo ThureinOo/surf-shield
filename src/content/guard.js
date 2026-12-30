@@ -37,6 +37,7 @@
     if (!res) return;
     if (res.allowed) enabled = false;
     overlaysOn = enabled && res.settings.overlays !== false;
+    if (!overlaysOn) stopObserving();
     // Forward to MAIN-world hooks (they have no runtime access).
     dispatchEvent(
       new CustomEvent("__surfshield_config", {
@@ -60,6 +61,15 @@
     }
     send({ type: "blocked-popup" });
   });
+
+  // First `max` characters of textContent, lowercased, without serialising the
+  // rest of a potentially multi-megabyte subtree.
+  function leadingText(root, max) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let text = "";
+    while (text.length < max && walker.nextNode()) text += walker.currentNode.data;
+    return text.slice(0, max).toLowerCase();
+  }
 
   // ---- ClickFix warning banner ----
   // The page just tried to put a shell command on the clipboard ("press
@@ -145,7 +155,7 @@
     if (clickFixScanned || clickFixShown) return;
     if (!document.body) return;
     // Cap text scan — long articles never have all three signal classes.
-    const text = (document.body.textContent || "").toLowerCase().slice(0, 8000);
+    const text = leadingText(document.body, 8000);
     if (text.length < 40) return;
 
     let score = 0;
@@ -196,12 +206,13 @@
   // ---- Invisible full-page overlay killer ----
   const neutralized = new WeakSet();
 
-  function looksLikeClickTrap(el) {
+  // The detectors take the element's computed style and rect from inspect(),
+  // which reads each once and rejects ordinary elements before any of them run.
+  function looksLikeClickTrap(el, style, rect) {
     if (neutralized.has(el)) return false;
     if (!(el instanceof HTMLElement)) return false;
     if (el.tagName === "HTML" || el.tagName === "BODY") return false;
 
-    const style = getComputedStyle(el);
     if (style.position !== "fixed" && style.position !== "absolute") return false;
     if (style.pointerEvents === "none") return false;
 
@@ -215,7 +226,6 @@
     // viewport still hijacks any click landing in that area. Tall-narrow or
     // wide-short overlays now trigger too (old width-AND-height check missed
     // them).
-    const rect = el.getBoundingClientRect();
     const area = rect.width * rect.height;
     const viewportArea = innerWidth * innerHeight;
     if (area < viewportArea * 0.4) return false;
@@ -333,17 +343,15 @@
     }
   }
 
-  function scoreInterstitial(el) {
+  function scoreInterstitial(el, style, rect) {
     if (suppressed.has(el)) return 0;
     if (!(el instanceof HTMLElement)) return 0;
     if (el.tagName === "HTML" || el.tagName === "BODY") return 0;
 
-    const style = getComputedStyle(el);
     if (style.position !== "fixed" && style.position !== "absolute") return 0;
     if (style.display === "none" || style.visibility === "hidden") return 0;
     if (parseFloat(style.opacity) < 0.1) return 0;
 
-    const rect = el.getBoundingClientRect();
     // Interstitials always cover the majority of the viewport (backdrop + card).
     // Anything smaller than 70% is a corner banner, not a page-blocking modal.
     if (rect.width < innerWidth * 0.7 || rect.height < innerHeight * 0.7) return 0;
@@ -398,7 +406,7 @@
     // Keyword scan on the first 2 KB of text — cheap and catches cookie/consent
     // banners, age gates, paywalls in most languages via the English/technical
     // words their frameworks emit.
-    const text = (el.textContent || "").toLowerCase().slice(0, 2000);
+    const text = leadingText(el, 2000);
     for (const kw of LEGIT_KEYWORDS) {
       if (text.indexOf(kw) !== -1) { score -= 3; break; }
     }
@@ -430,17 +438,15 @@
   // corner banners). Different threat model than interstitials: they don't
   // cover the page, so backdrop/scroll-lock signals don't apply. The dominant
   // tell is a cross-site link injected into a fixed card after page load.
-  function scoreFloatingAd(el) {
+  function scoreFloatingAd(el, style, rect) {
     if (suppressed.has(el)) return 0;
     if (!(el instanceof HTMLElement)) return 0;
     if (el.tagName === "HTML" || el.tagName === "BODY") return 0;
 
-    const style = getComputedStyle(el);
     if (style.position !== "fixed") return 0; // sticky corner ads are always position:fixed
     if (style.display === "none" || style.visibility === "hidden") return 0;
     if (parseFloat(style.opacity) < 0.1) return 0;
 
-    const rect = el.getBoundingClientRect();
     // Skip icons/pixels and full-viewport interstitials (handled elsewhere).
     if (rect.width < 120 || rect.height < 60) return 0;
     if (rect.width >= innerWidth * 0.7 && rect.height >= innerHeight * 0.7) return 0;
@@ -454,7 +460,7 @@
 
     // Auth forms + legit keywords = never an ad.
     if (el.querySelector("input[type=password], input[type=email]")) return 0;
-    const text = (el.textContent || "").toLowerCase().slice(0, 2000);
+    const text = leadingText(el, 2000);
     for (const kw of LEGIT_KEYWORDS) {
       if (text.indexOf(kw) !== -1) return 0;
     }
@@ -491,58 +497,129 @@
     return score;
   }
 
-  function scanInterstitials(root) {
-    if (!overlaysOn || !root || !root.querySelectorAll) return;
-    // Also score the root itself — MutationObserver added-node paths pass the
-    // ad wrapper directly, and querySelectorAll only reaches descendants.
-    if (root instanceof HTMLElement && !suppressed.has(root)) {
-      if (scoreInterstitial(root) >= 4) { killInterstitial(root); return; }
-      if (scoreFloatingAd(root) >= 3) { killInterstitial(root); return; }
-    }
-    // Only elements that could plausibly be a modal shell — cheap filter first,
-    // scoring is per-element and involves getComputedStyle.
-    for (const el of root.querySelectorAll("div, section, aside, dialog, [role='dialog']")) {
-      if (suppressed.has(el)) continue;
-      if (scoreInterstitial(el) >= 4) { killInterstitial(el); continue; }
-      if (scoreFloatingAd(el) >= 3) killInterstitial(el);
-    }
+  const TRAP_TAGS = new Set(["DIV", "A", "SPAN", "IFRAME", "SECTION"]);
+  const MODAL_TAGS = new Set(["DIV", "SECTION", "ASIDE", "DIALOG"]);
+
+  // Returns which detectors flag this element: { trap, ad }, or null.
+  function inspect(el, checkTrap, checkAd) {
+    if (!(el instanceof HTMLElement)) return null;
+    const style = getComputedStyle(el);
+    // Every detector needs a positioned element with z-index >= 50; almost
+    // nothing on a normal page passes, so layout is rarely read at all.
+    if (style.position !== "fixed" && style.position !== "absolute") return null;
+    if (!(parseInt(style.zIndex, 10) >= 50)) return null;
+    const rect = el.getBoundingClientRect();
+    const trap = checkTrap && looksLikeClickTrap(el, style, rect);
+    const ad = checkAd &&
+      (scoreInterstitial(el, style, rect) >= 4 || scoreFloatingAd(el, style, rect) >= 3);
+    return trap || ad ? { trap, ad } : null;
   }
 
   // Track shadow roots we've already wired up so we don't re-observe them.
   const observedRoots = new WeakSet();
 
-  function scan(root) {
-    if (!overlaysOn || !root.querySelectorAll) return;
-    for (const el of root.querySelectorAll("div, a, span, iframe, section")) {
-      if (looksLikeClickTrap(el)) neutralize(el);
-    }
-    scanInterstitials(root);
-    // Recurse into any open shadow roots — full-viewport transparent overlays
-    // are increasingly hidden inside shadow trees to dodge selectors.
+  // One pass over a subtree. Matches are collected first and hidden afterwards
+  // so style writes don't force a reflow between reads.
+  function scan(root, { traps = true } = {}) {
+    if (!overlaysOn || !root || !root.querySelectorAll) return;
+    const hits = [];
+    const check = (el, checkTrap, checkAd) => {
+      if ((checkTrap || checkAd) && inspect(el, checkTrap, checkAd)) hits.push([el, checkTrap, checkAd]);
+    };
+    // The root itself may be the ad wrapper; any tag counts there.
+    check(root, traps, true);
+    const shadowRoots = [];
+    if (root.shadowRoot) shadowRoots.push(root.shadowRoot);
     for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) observeRoot(el.shadowRoot);
+      check(
+        el,
+        traps && TRAP_TAGS.has(el.tagName),
+        MODAL_TAGS.has(el.tagName) || el.getAttribute("role") === "dialog"
+      );
+      // Full-viewport transparent overlays are increasingly hidden inside
+      // open shadow trees to dodge selectors.
+      if (el.shadowRoot) shadowRoots.push(el.shadowRoot);
     }
+    applyHits(hits);
+    for (const sr of shadowRoots) observeRoot(sr);
+  }
+
+  function applyHits(hits) {
+    for (const [el, checkTrap, checkAd] of hits) {
+      // Re-check at apply time: hiding a wrapper already deals with
+      // (and must not double-count) matches nested inside it.
+      const hit = inspect(el, checkTrap, checkAd);
+      if (!hit) continue;
+      if (hit.trap) neutralize(el);
+      if (hit.ad) killInterstitial(el);
+    }
+  }
+
+  // Busy pages mutate the DOM hundreds of times per frame. Queue the affected
+  // elements and look at each once per frame instead of on every mutation.
+  const addedNodes = new Set();
+  const changedNodes = new Set();
+  let flushFrame = 0;
+  let flushTask = 0;
+  let flushTimer = 0;
+
+  function scheduleFlush() {
+    if (flushTimer) return;
+    // Run just after the frame renders: styles and layout are clean by then, so
+    // reading them reuses the browser's work instead of forcing it early.
+    flushFrame = requestAnimationFrame(() => { flushTask = setTimeout(flush, 0); });
+    // rAF is paused in background tabs and throttled in offscreen frames.
+    flushTimer = setTimeout(flush, 250);
+  }
+
+  function flush() {
+    cancelAnimationFrame(flushFrame);
+    clearTimeout(flushTask);
+    clearTimeout(flushTimer);
+    flushTimer = 0;
+    const added = new Set(addedNodes);
+    const changed = [...changedNodes];
+    addedNodes.clear();
+    changedNodes.clear();
+    if (!overlaysOn) return;
+
+    // Is this node inside a subtree that is being scanned anyway?
+    const covered = (node) => {
+      for (let p = node.parentNode; p; p = p.parentNode) if (added.has(p)) return true;
+      return false;
+    };
+    for (const node of added) {
+      if (node.isConnected && !covered(node)) scan(node);
+    }
+    // Attribute changes matter too — the ad often sits in the DOM hidden
+    // (display:none) until a timer flips it visible.
+    applyHits(
+      changed
+        .filter((el) => el.isConnected && !added.has(el) && inspect(el, false, true))
+        .map((el) => [el, false, true])
+    );
   }
 
   const observer = new MutationObserver((mutations) => {
     if (!overlaysOn) return;
     for (const m of mutations) {
-      for (const node of m.addedNodes) {
-        if (node instanceof HTMLElement) {
-          if (looksLikeClickTrap(node)) neutralize(node);
-          scan(node);
+      if (m.type === "attributes") {
+        if (m.target instanceof HTMLElement) changedNodes.add(m.target);
+      } else {
+        for (const node of m.addedNodes) {
+          if (node instanceof HTMLElement) addedNodes.add(node);
         }
       }
-      // Attribute changes on existing nodes matter for both detectors — the ad
-      // often lives in the DOM at load time hidden (display:none), then a
-      // timer flips display:block. Re-score the mutated element.
-      if (m.type === "attributes" && m.target instanceof HTMLElement) {
-        const t = m.target;
-        if (scoreInterstitial(t) >= 4) { killInterstitial(t); continue; }
-        if (scoreFloatingAd(t) >= 3) killInterstitial(t);
-      }
     }
+    if (addedNodes.size || changedNodes.size) scheduleFlush();
   });
+
+  // Trusted site or feature off: stop paying for mutation records entirely.
+  function stopObserving() {
+    observer.disconnect();
+    addedNodes.clear();
+    changedNodes.clear();
+  }
 
   function observeRoot(root) {
     if (!root || observedRoots.has(root)) return;
@@ -559,19 +636,14 @@
   }
 
   function start() {
+    if (!overlaysOn) return;
     observeRoot(document);
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["style", "class", "hidden"]
-    });
     // Delayed re-scans catch interstitials whose timer fires after DCL — the
     // MutationObserver picks up most, but display-flip-only changes on ancestors
     // can be missed if the scored element itself wasn't mutated. Cheap safety net.
-    setTimeout(() => scanInterstitials(document), 3000);
-    setTimeout(() => scanInterstitials(document), 8000);
-    setTimeout(() => scanInterstitials(document), 20000);
+    for (const ms of [3000, 8000, 20000]) {
+      setTimeout(() => scan(document, { traps: false }), ms);
+    }
   }
 
   if (document.readyState === "loading") {

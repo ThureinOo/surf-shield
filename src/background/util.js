@@ -87,6 +87,17 @@ export function etldPlusOne(hostname) {
   return lastTwo;
 }
 
+// True if hostname, or any parent domain of it, is in the set.
+export function domainInSet(hostname, set) {
+  let h = hostname;
+  for (;;) {
+    if (set.has(h)) return true;
+    const dot = h.indexOf(".");
+    if (dot === -1) return false;
+    h = h.slice(dot + 1);
+  }
+}
+
 export function levenshtein(a, b) {
   if (Math.abs(a.length - b.length) > 2) return 99;
   const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
